@@ -221,7 +221,6 @@ class _AudioPipeline:
         self._tasks: list[asyncio.Task] = []
         self._pt: int | None = None
         self._sdp_lines: list[str] = []
-        self.first_timestamp: int | None = None  # ts of the first RTP packet
         self._warned_pt = False
         self._stopped = False
 
@@ -428,8 +427,6 @@ class _AudioPipeline:
                     "check the ffmpeg build", pt, self._pt,
                 )
             return
-        if self.first_timestamp is None:
-            self.first_timestamp = struct.unpack("!I", pkt[4:8])[0]
         for q in list(self._client_queues):
             try:
                 q.put_nowait(pkt)
@@ -648,9 +645,7 @@ class _RTSPClientHandler:
         ):
             audio_q = asyncio.Queue(maxsize=_AUDIO_CLIENT_MAX)
             audio_pipeline.subscribe(audio_q)
-            audio_task = asyncio.ensure_future(
-                self._forward_audio(audio_q, audio_pipeline)
-            )
+            audio_task = asyncio.ensure_future(self._forward_audio(audio_q))
 
         start_ts = self._rtp_ts
         base_ms: int | None = None
@@ -696,26 +691,31 @@ class _RTSPClientHandler:
             if audio_q is not None and audio_pipeline is not None:
                 audio_pipeline.unsubscribe(audio_q)
 
-    async def _forward_audio(
-        self, queue: asyncio.Queue, pipeline: "_AudioPipeline"
-    ) -> None:
+    async def _forward_audio(self, queue: asyncio.Queue) -> None:
         """Restamp ffmpeg's RTP timestamps onto the video clock and forward.
 
         Both tracks must share one timeline: video carries
         ``video_start + capture_delta * 90`` on a 90 kHz clock, so an audio
         packet covering the same capture moment carries
         ``audio_start + capture_delta * 16`` on the 16 kHz clock, where
-        ``audio_start = video_start * 16 / 90``.  ffmpeg's own timestamps are
-        re-based by one constant offset (first packet → our origin), which
-        keeps audio and video aligned while the camera delivers audio
-        without loss; sustained loss makes audio lag proportionally.
+        ``audio_start = video_start * 16 / 90``.
+
+        The mapping baseline is re-captured whenever the video timeline
+        (re)starts (``_audio_origin`` changes): the first audio packet seen
+        after that point covers the origin moment, so it becomes the new
+        baseline and everything after it is placed relative to it.  The
+        encoder process outlives individual viewing sessions and its RTP
+        timestamps keep running, so a single global "first packet ever"
+        baseline would place a later session's audio seconds (or minutes)
+        ahead of its fresh video origin — the audio would play late and the
+        player's A/V sync would break.
 
         Packets that arrive before the video clock is established (first
         keyframe of a session) are skipped — that is the first few hundred
         milliseconds of a viewing session at most.
         """
-        shift: int | None = None
         seen_origin: int | None = None
+        baseline: int | None = None
         try:
             while True:
                 pkt = await asyncio.wait_for(
@@ -724,15 +724,15 @@ class _RTSPClientHandler:
                 if pkt is None:
                     break
                 origin = self._audio_origin
-                first = pipeline.first_timestamp
-                if origin is None or first is None:
-                    continue  # clocks not established yet
-                if origin != seen_origin:
-                    # video timeline (re)started — rebase the audio clock
-                    seen_origin = origin
-                    shift = (origin - first) & 0xFFFFFFFF
+                if origin is None:
+                    continue  # video clock not established yet
                 ts = struct.unpack_from("!I", pkt, 4)[0]
-                new_ts = (ts + shift) & 0xFFFFFFFF
+                if origin != seen_origin:
+                    # video timeline (re)started — this packet covers the
+                    # origin moment; make it the new baseline
+                    seen_origin = origin
+                    baseline = ts
+                new_ts = (ts - baseline + origin) & 0xFFFFFFFF
                 pkt = pkt[:4] + struct.pack("!I", new_ts) + pkt[8:]
                 self._writer.write(_rtp_interleave(_AUDIO_CHANNEL, pkt))
                 await self._writer.drain()
