@@ -135,6 +135,15 @@ class VLVLFrameReceiver:
         Returns True if the camera accepted the session.
         """
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        # The camera delivers in Wi-Fi bursts; with a busy event loop the
+        # default (~200 KB) receive buffer can overflow and the kernel drops
+        # datagrams — every dropped audio packet is an unrecoverable gap
+        # (robotic voice).  Ask for a generous buffer; the kernel caps it at
+        # net.core.rmem_max (4 MB on the HA image).
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
+        except OSError:
+            pass
         sock.bind(("0.0.0.0", 0))
         sock.setblocking(False)
         self._port = sock.getsockname()[1]
@@ -277,6 +286,8 @@ class VLVLFrameReceiver:
         loop = asyncio.get_running_loop()
         pending: dict[int, _PendingFrame] = {}  # seqS -> frame being assembled
         released_up_to = -1  # seqS of the last frame released or dropped
+        audio_seen: set[int] = set()  # seqCs of audio already handed over
+        audio_floor: int | None = None  # seqCs below this left audio_seen
 
         self._streaming = True
         mode_task = None
@@ -285,6 +296,20 @@ class VLVLFrameReceiver:
         try:
             async for pkt_type, seq_s, seq_c, payload, ts_ms, count in self._stream_packets(loop):
                 if pkt_type == _AUDIO_FRAME_TYPE:
+                    # The camera paces on our ACK ring and retransmits what
+                    # it sees as missing.  Video dedups naturally (packets
+                    # dict + released_up_to filter); audio had no guard, so
+                    # every retransmit was fed a second time: the same 64 ms
+                    # played twice (echo) while the restamped audio timeline
+                    # ran ahead of the video clock (stretch).
+                    if audio_floor is not None and seq_c < audio_floor:
+                        continue  # stale straggler: too late to play anyway
+                    if seq_c in audio_seen:
+                        continue  # retransmit of audio already delivered
+                    audio_seen.add(seq_c)
+                    if len(audio_seen) >= _ACK_WINDOW:
+                        audio_floor = max(audio_seen) - _ACK_WINDOW + 1
+                        audio_seen = {s for s in audio_seen if s >= audio_floor}
                     if on_audio is not None:
                         on_audio(self._decrypt_dense(payload), ts_ms)
                     continue
