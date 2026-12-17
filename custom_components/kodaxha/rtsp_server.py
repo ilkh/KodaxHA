@@ -346,7 +346,13 @@ class _AudioPipeline:
                 return None
             if err:
                 _LOGGER.debug("KodaxHA audio probe stderr: %r", err)
-            lines = open(sdp_path, encoding="utf-8", errors="replace").read().splitlines()  # noqa: SIM115
+
+            def _read_sdp() -> list[str]:
+                with open(sdp_path, encoding="utf-8", errors="replace") as f:
+                    return f.read().splitlines()
+
+            # Off the event loop: HA flags blocking file I/O in async code.
+            lines = await asyncio.to_thread(_read_sdp)
             m_line = next((l for l in lines if l.startswith("m=audio")), "")
             if m_line:
                 pt = int(m_line.split()[-1])
