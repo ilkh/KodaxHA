@@ -21,7 +21,11 @@ Protocol notes:
   • NALUs larger than _RTP_MAX_PAYLOAD_BYTES are fragmented with FU-A (RFC 6184 §5.8)
   • RTP timestamps come from the camera's capture times, so players can smooth
     out the bursts the camera's Wi-Fi delivers frames in
-  • The camera's audio (G.722, 16 kHz) is not offered yet
+  • Audio: the camera's G.722 track (Full mode) is fed to an ffmpeg subprocess
+    that transcodes it to AAC and muxes it as RTP; the resulting packets are
+    restamped onto the video clock and offered as a second RTSP track on
+    interleaved channel 2.  If ffmpeg is unavailable the server degrades to
+    video-only.
 """
 from __future__ import annotations
 
@@ -31,6 +35,7 @@ import os
 import random
 import socket
 import struct
+import tempfile
 import time
 from typing import Any, Callable
 
@@ -56,6 +61,13 @@ _IDLE_STOP_S = 30.0  # keep streaming this long after the last viewer leaves
 # up to the cap and resets whenever a session actually delivered video.
 _MIN_RECONNECT_DELAY_S = 2.0
 _MAX_RECONNECT_DELAY_S = 60.0
+
+# ── Audio pipeline constants ────────────────────────────────────────────────
+_AUDIO_CHANNEL = 2          # RTSP interleaved channel for audio (video uses 0)
+_AUDIO_FEED_MAX = 64        # G.722 packets buffered for ffmpeg (~4 s)
+_AUDIO_CLIENT_MAX = 10      # RTP packets buffered per client (~2 s)
+_AUDIO_PROBE_TIMEOUT_S = 15.0
+_AUDIO_IDLE_TIMEOUT_S = 30.0  # parity with the video forwarding loop
 
 # ── RTP helpers ────────────────────────────────────────────────────────────
 
@@ -160,6 +172,305 @@ def _split_nalus(annex_b: bytes) -> list[bytes]:
     return nalus
 
 
+# ── Audio pipeline (G.722 → AAC via ffmpeg) ─────────────────────────────────
+
+class _AudioFanoutProtocol(asyncio.DatagramProtocol):
+    """Receives ffmpeg's RTP datagrams and fans them out to client queues."""
+
+    def __init__(self, pipeline: "_AudioPipeline") -> None:
+        self._pipeline = pipeline
+
+    def datagram_received(self, data: bytes, addr: Any) -> None:  # noqa: ANN001
+        self._pipeline._on_rtp(data)
+
+    def error_received(self, exc: Exception) -> None:
+        _LOGGER.debug("KodaxHA audio: RTP endpoint error: %s", exc)
+
+
+class _AudioPipeline:
+    """Transcodes the camera's G.722 audio to AAC RTP through an ffmpeg child.
+
+    Data flow::
+
+        VLVL on_audio (G.722 bytes) ──► ffmpeg stdin (raw g722 demuxer)
+                                          └─► native AAC encoder
+                                              └─► RTP muxer ─► UDP 127.0.0.1:P
+        UDP reader ─► per-client asyncio.Queue ─► client handler restamps the
+        RTP timestamp onto the video clock and forwards it as RTSP-interleaved
+        data on channel 2.
+
+    SDP parameters (payload type, rtpmap, fmtp with the AudioSpecificConfig)
+    are computed up-front by a short throwaway probe ffmpeg run in start():
+    RTSP clients DESCRIBE before PLAY, i.e. before a single audio byte has
+    flowed, while the runtime encoder only writes its SDP once it has
+    decoded its first input packet.  Probe and runtime are the same binary
+    with the same codec arguments and pick identical parameters; a mismatch
+    at runtime is detected and logged by the fan-out.
+
+    If ffmpeg is missing or fails, start() returns False and the server keeps
+    serving video only.
+    """
+
+    def __init__(self) -> None:
+        self._proc: asyncio.subprocess.Process | None = None
+        self._transport: asyncio.DatagramTransport | None = None
+        self._feed_q: asyncio.Queue[tuple[bytes, int]] = asyncio.Queue(
+            _AUDIO_FEED_MAX
+        )
+        self._client_queues: list[asyncio.Queue] = []
+        self._tasks: list[asyncio.Task] = []
+        self._pt: int | None = None
+        self._sdp_lines: list[str] = []
+        self.first_timestamp: int | None = None  # ts of the first RTP packet
+        self._warned_pt = False
+        self._stopped = False
+
+    # -- lifecycle ---------------------------------------------------------
+
+    async def start(self) -> bool:
+        """Probe the SDP parameters, then spawn the runtime encoder.
+
+        Returns True when the pipeline is usable; False means video-only.
+        """
+        probed = await self._probe_sdp()
+        if probed is None:
+            return False
+        self._pt, self._sdp_lines = probed
+
+        loop = asyncio.get_running_loop()
+        self._transport, _ = await loop.create_datagram_endpoint(
+            lambda: _AudioFanoutProtocol(self),
+            local_addr=(_RTSP_SERVER_BIND_IP, 0),
+        )
+        port = self._transport.get_extra_info("sockname")[1]
+
+        try:
+            self._proc = await asyncio.create_subprocess_exec(
+                "ffmpeg",
+                "-hide_banner",
+                "-loglevel", "error",
+                # Without these, avformat_find_stream_info() swallows ~25 KB
+                # (≈3 s of audio at real-time pace) before returning, and the
+                # transcode loop then replays it all as one burst — audio would
+                # start seconds late and stay out of sync.  The raw g722
+                # demuxer needs no probing: all parameters come from its
+                # header, so the analysis budget can go to zero.
+                "-probesize", "32",
+                "-analyzeduration", "0",
+                "-f", "g722", "-i", "pipe:0",
+                "-c:a", "aac",
+                "-f", "rtp", f"rtp://127.0.0.1:{port}",
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+            )
+        except (FileNotFoundError, OSError) as err:
+            _LOGGER.warning(
+                "KodaxHA audio: could not start ffmpeg (%s); video only", err
+            )
+            self._transport.close()
+            self._transport = None
+            return False
+
+        self._tasks = [
+            asyncio.ensure_future(self._write_stdin()),
+            asyncio.ensure_future(self._read_stderr()),
+        ]
+        _LOGGER.debug(
+            "KodaxHA audio pipeline ready (AAC payload type %d, UDP %d)",
+            self._pt, port,
+        )
+        return True
+
+    async def stop(self) -> None:
+        """Terminate ffmpeg, close the endpoint and wake up client forwarders."""
+        self._stopped = True
+        for task in self._tasks:
+            task.cancel()
+        self._tasks = []
+        if self._transport is not None:
+            self._transport.close()
+            self._transport = None
+        if self._proc is not None and self._proc.returncode is None:
+            self._proc.kill()
+            try:
+                await asyncio.wait_for(self._proc.wait(), timeout=2)
+            except (asyncio.TimeoutError, OSError):
+                pass
+        self._proc = None
+        for q in list(self._client_queues):
+            try:
+                q.put_nowait(None)
+            except asyncio.QueueFull:
+                pass
+        self._client_queues.clear()
+
+    async def _probe_sdp(self) -> tuple[int, list[str]] | None:
+        """Learn the RTP parameters in advance with a throwaway ffmpeg run."""
+        fd, sdp_path = tempfile.mkstemp(prefix="kodaxha_audio_", suffix=".sdp")
+        os.close(fd)
+        # Keep the dummy UDP port bound while the probe sends, so no ICMP
+        # port-unreachable bounces back at ffmpeg.
+        sink = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sink.bind((_RTSP_SERVER_BIND_IP, 0))
+        dummy_port = sink.getsockname()[1]
+        pt: int | None = None
+        media: list[str] = []
+        try:
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    "ffmpeg",
+                    "-hide_banner", "-loglevel", "error", "-y",
+                    "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono",
+                    "-t", "0.2",
+                    "-c:a", "aac",
+                    "-f", "rtp", f"rtp://127.0.0.1:{dummy_port}",
+                    "-sdp_file", sdp_path,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+            except (FileNotFoundError, OSError) as err:
+                _LOGGER.warning(
+                    "KodaxHA audio: ffmpeg unavailable (%s); video only", err
+                )
+                return None
+            try:
+                _, err = await asyncio.wait_for(
+                    proc.communicate(), timeout=_AUDIO_PROBE_TIMEOUT_S
+                )
+            except asyncio.TimeoutError:
+                proc.kill()
+                _LOGGER.warning(
+                    "KodaxHA audio: SDP probe timed out; video only"
+                )
+                return None
+            if err:
+                _LOGGER.debug("KodaxHA audio probe stderr: %r", err)
+            lines = open(sdp_path, encoding="utf-8", errors="replace").read().splitlines()  # noqa: SIM115
+            m_line = next((l for l in lines if l.startswith("m=audio")), "")
+            if m_line:
+                pt = int(m_line.split()[-1])
+                rtpmap = next(
+                    (l for l in lines if l.startswith(f"a=rtpmap:{pt} ")), None
+                )
+                fmtp = next(
+                    (l for l in lines if l.startswith(f"a=fmtp:{pt} ")), None
+                )
+                media = [f"m=audio 0 RTP/AVP {pt}", "a=control:trackID=1"]
+                if rtpmap:
+                    media.append(rtpmap)
+                if fmtp:
+                    media.append(fmtp)
+        except (OSError, ValueError) as err:
+            _LOGGER.warning(
+                "KodaxHA audio: probe SDP unreadable (%s); video only", err
+            )
+            pt = None
+        finally:
+            sink.close()
+            try:
+                os.unlink(sdp_path)
+            except OSError:
+                pass
+        if pt is None or len(media) < 2:
+            return None
+        return pt, media
+
+    # -- SDP for DESCRIBE ----------------------------------------------------
+
+    @property
+    def alive(self) -> bool:
+        return self._proc is not None and self._proc.returncode is None
+
+    @property
+    def sdp_lines(self) -> list[str]:
+        """SDP media block for the audio track."""
+        return list(self._sdp_lines)
+
+    # -- data path -----------------------------------------------------------
+
+    def feed(self, payload: bytes, capture_ms: int) -> None:
+        """Queue one decrypted G.722 packet for ffmpeg.
+
+        Called synchronously from the VLVL frame loop; never blocks — when
+        ffmpeg falls behind, dropping an audio packet beats stalling video.
+        """
+        if self._stopped or self._proc is None:
+            return
+        try:
+            self._feed_q.put_nowait((payload, capture_ms))
+        except asyncio.QueueFull:
+            pass
+
+    def subscribe(self, q: asyncio.Queue) -> None:
+        self._client_queues.append(q)
+
+    def unsubscribe(self, q: asyncio.Queue) -> None:
+        if q in self._client_queues:
+            self._client_queues.remove(q)
+
+    def _on_rtp(self, pkt: bytes) -> None:
+        """Datagram hook: validate and fan one RTP packet out to clients."""
+        if len(pkt) < 12 or (pkt[0] >> 6) != 2:
+            return
+        pt = pkt[1] & 0x7F
+        if pt != self._pt:
+            if not self._warned_pt:
+                self._warned_pt = True
+                _LOGGER.warning(
+                    "KodaxHA audio: RTP payload type %d != probed %d; "
+                    "check the ffmpeg build", pt, self._pt,
+                )
+            return
+        if self.first_timestamp is None:
+            self.first_timestamp = struct.unpack("!I", pkt[4:8])[0]
+        for q in list(self._client_queues):
+            try:
+                q.put_nowait(pkt)
+            except asyncio.QueueFull:
+                pass  # slow client: drop audio rather than stall the reader
+
+    async def _write_stdin(self) -> None:
+        stdin = self._proc.stdin
+        assert stdin is not None
+        try:
+            while True:
+                payload, _capture_ms = await self._feed_q.get()
+                stdin.write(payload)
+                await stdin.drain()
+        except OSError:
+            pass  # ffmpeg died; _read_stderr reports and wakes the clients
+
+    async def _read_stderr(self) -> None:
+        proc = self._proc
+        assert proc is not None and proc.stderr is not None
+        try:
+            while True:
+                line = await proc.stderr.readline()
+                if not line:
+                    break
+                text = line.decode(errors="replace").strip()
+                if text:
+                    _LOGGER.warning("KodaxHA audio (ffmpeg): %s", text)
+        except asyncio.CancelledError:
+            return
+        except OSError:
+            pass
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=2)
+        except asyncio.TimeoutError:
+            pass
+        _LOGGER.warning(
+            "KodaxHA audio: ffmpeg exited (rc=%s); audio unavailable "
+            "until the integration reloads", proc.returncode,
+        )
+        for q in list(self._client_queues):
+            try:
+                q.put_nowait(None)
+            except asyncio.QueueFull:
+                pass
+
+
 # ── RTSP session handler ────────────────────────────────────────────────────
 
 class _RTSPClientHandler:
@@ -175,6 +486,7 @@ class _RTSPClientHandler:
         server_port: int = 0,
         subscribe: Callable[[asyncio.Queue], None] | None = None,
         unsubscribe: Callable[[asyncio.Queue], None] | None = None,
+        audio_pipeline: "_AudioPipeline | None" = None,
     ) -> None:
         self._reader = reader
         self._writer = writer
@@ -184,10 +496,15 @@ class _RTSPClientHandler:
         self._server_port = server_port
         self._subscribe = subscribe or (lambda q: None)
         self._unsubscribe = unsubscribe or (lambda q: None)
+        self._audio = audio_pipeline
         self._session_id = f"{random.randint(0, 0xFFFFFFFF):08X}"
         self._ssrc = random.randint(0, 0xFFFFFFFF)
         self._rtp_seq: int = random.randint(0, 0xFFFF)
         self._rtp_ts: int = random.randint(0, 0xFFFFFFFF)
+        # Audio state: set once the video clock is established, so the audio
+        # forwarder can put both tracks on one timeline.
+        self._audio_origin: int | None = None
+        self._audio_advertised = False
 
     # -- RTSP request dispatcher ----------------------------------------
 
@@ -208,6 +525,7 @@ class _RTSPClientHandler:
                 if len(parts) < 2:
                     continue
                 method = parts[0]
+                url = parts[1] if len(parts) > 1 else ""
                 # Read headers until blank line
                 headers: dict[str, str] = {}
                 while True:
@@ -233,7 +551,7 @@ class _RTSPClientHandler:
                 elif method == "DESCRIBE":
                     await self._handle_describe(cseq)
                 elif method == "SETUP":
-                    await self._handle_setup(cseq, headers)
+                    await self._handle_setup(cseq, headers, url)
                 elif method == "PLAY":
                     await self._handle_play(cseq, http_session)
                 elif method == "TEARDOWN":
@@ -249,17 +567,21 @@ class _RTSPClientHandler:
 
     async def _handle_describe(self, cseq: str) -> None:
         base = f"rtsp://{_RTSP_SERVER_BIND_IP}:{self._server_port}/"
-        sdp = (
-            "v=0\r\n"
-            f"o=- 0 0 IN IP4 {_RTSP_SERVER_BIND_IP}\r\n"
-            "s=KodaxHA Camera\r\n"
-            f"c=IN IP4 {_RTSP_SERVER_BIND_IP}\r\n"
-            "t=0 0\r\n"
-            "m=video 0 RTP/AVP 96\r\n"
-            "a=control:trackID=0\r\n"
-            "a=rtpmap:96 H264/90000\r\n"
-            "a=fmtp:96 packetization-mode=1\r\n"
-        )
+        sdp_parts = [
+            "v=0",
+            f"o=- 0 0 IN IP4 {_RTSP_SERVER_BIND_IP}",
+            "s=KodaxHA Camera",
+            f"c=IN IP4 {_RTSP_SERVER_BIND_IP}",
+            "t=0 0",
+            "m=video 0 RTP/AVP 96",
+            "a=control:trackID=0",
+            "a=rtpmap:96 H264/90000",
+            "a=fmtp:96 packetization-mode=1",
+        ]
+        if self._audio is not None and self._audio.alive:
+            sdp_parts.extend(self._audio.sdp_lines)
+            self._audio_advertised = True
+        sdp = "\r\n".join(sdp_parts) + "\r\n"
         body = sdp.encode()
         await self._send_response(
             cseq,
@@ -271,12 +593,23 @@ class _RTSPClientHandler:
             body,
         )
 
-    async def _handle_setup(self, cseq: str, headers: dict[str, str]) -> None:
+    async def _handle_setup(
+        self, cseq: str, headers: dict[str, str], url: str
+    ) -> None:
+        # The server assigns interleaved channels: video on 0-1, audio on
+        # 2-3 (RFC 2326 §10.12 — the response supersedes the request).
+        track = url.rsplit("/", 1)[-1]
+        is_audio = track.startswith("trackID=1")
+        if is_audio and (self._audio is None or not self._audio.alive):
+            await self._send_response(cseq, "454 Session Not Found")
+            return
+        channel = _AUDIO_CHANNEL if is_audio else 0
         await self._send_response(
             cseq,
             "200 OK",
             {
-                "Transport": "RTP/AVP/TCP;unicast;interleaved=0-1",
+                "Transport": f"RTP/AVP/TCP;unicast;"
+                             f"interleaved={channel}-{channel + 1}",
                 "Session": self._session_id,
             },
         )
@@ -296,6 +629,23 @@ class _RTSPClientHandler:
         # Items are (frame, camera capture ms); None signals the stream ended.
         frame_q: asyncio.Queue[tuple[bytes, int] | None] = asyncio.Queue(maxsize=30)
         self._subscribe(frame_q)  # starts the camera stream if it isn't running
+
+        # Audio: a second queue fed by the ffmpeg pipeline, forwarded on its
+        # own interleaved channel by a parallel task.
+        audio_q: asyncio.Queue | None = None
+        audio_task: asyncio.Task | None = None
+        audio_pipeline = self._audio
+        if (
+            self._audio_advertised
+            and audio_pipeline is not None
+            and audio_pipeline.alive
+        ):
+            audio_q = asyncio.Queue(maxsize=_AUDIO_CLIENT_MAX)
+            audio_pipeline.subscribe(audio_q)
+            audio_task = asyncio.ensure_future(
+                self._forward_audio(audio_q, audio_pipeline)
+            )
+
         start_ts = self._rtp_ts
         base_ms: int | None = None
         last_ms = 0
@@ -319,6 +669,9 @@ class _RTSPClientHandler:
                 if base_ms is None or not 0 <= capture_ms - last_ms < 5000:
                     # first frame, or the camera clock jumped (new session)
                     start_ts, base_ms = (self._rtp_ts + 6000) & 0xFFFFFFFF, capture_ms
+                    # Expose the video timeline origin so the audio forwarder
+                    # can map both tracks onto the same wall clock.
+                    self._audio_origin = (start_ts * 16) // 90
                 last_ms = capture_ms
                 self._rtp_ts = (start_ts + (capture_ms - base_ms) * 90) & 0xFFFFFFFF
                 nalus = _split_nalus(frame)
@@ -332,6 +685,58 @@ class _RTSPClientHandler:
             pass
         finally:
             self._unsubscribe(frame_q)
+            if audio_task is not None:
+                audio_task.cancel()
+            if audio_q is not None and audio_pipeline is not None:
+                audio_pipeline.unsubscribe(audio_q)
+
+    async def _forward_audio(
+        self, queue: asyncio.Queue, pipeline: "_AudioPipeline"
+    ) -> None:
+        """Restamp ffmpeg's RTP timestamps onto the video clock and forward.
+
+        Both tracks must share one timeline: video carries
+        ``video_start + capture_delta * 90`` on a 90 kHz clock, so an audio
+        packet covering the same capture moment carries
+        ``audio_start + capture_delta * 16`` on the 16 kHz clock, where
+        ``audio_start = video_start * 16 / 90``.  ffmpeg's own timestamps are
+        re-based by one constant offset (first packet → our origin), which
+        keeps audio and video aligned while the camera delivers audio
+        without loss; sustained loss makes audio lag proportionally.
+
+        Packets that arrive before the video clock is established (first
+        keyframe of a session) are skipped — that is the first few hundred
+        milliseconds of a viewing session at most.
+        """
+        shift: int | None = None
+        seen_origin: int | None = None
+        try:
+            while True:
+                pkt = await asyncio.wait_for(
+                    queue.get(), timeout=_AUDIO_IDLE_TIMEOUT_S
+                )
+                if pkt is None:
+                    break
+                origin = self._audio_origin
+                first = pipeline.first_timestamp
+                if origin is None or first is None:
+                    continue  # clocks not established yet
+                if origin != seen_origin:
+                    # video timeline (re)started — rebase the audio clock
+                    seen_origin = origin
+                    shift = (origin - first) & 0xFFFFFFFF
+                ts = struct.unpack_from("!I", pkt, 4)[0]
+                new_ts = (ts + shift) & 0xFFFFFFFF
+                pkt = pkt[:4] + struct.pack("!I", new_ts) + pkt[8:]
+                self._writer.write(_rtp_interleave(_AUDIO_CHANNEL, pkt))
+                await self._writer.drain()
+        except (
+            ConnectionResetError,
+            BrokenPipeError,
+            asyncio.CancelledError,
+            asyncio.TimeoutError,
+        ):
+            pass
 
     # -- RTSP response builder ------------------------------------------
 
@@ -399,6 +804,8 @@ class KodaxRTSPServer:
         # restarts so a stuck camera is not re-probed every time the HA stream
         # worker reconnects.
         self._reconnect_delay = _MIN_RECONNECT_DELAY_S
+        # G.722 → AAC audio pipeline (None when ffmpeg is unavailable).
+        self._audio: _AudioPipeline | None = None
 
     @property
     def rtsp_url(self) -> str | None:
@@ -484,6 +891,21 @@ class KodaxRTSPServer:
         if sockets:
             self._port = sockets[0].getsockname()[1]
 
+        # Audio pipeline: probe the SDP parameters and spawn the ffmpeg
+        # transcoder.  Failures degrade to video-only, never fatal.
+        self._audio = _AudioPipeline()
+        try:
+            if not await self._audio.start():
+                _LOGGER.warning(
+                    "KodaxHA audio disabled (pipeline probe failed); video only"
+                )
+                self._audio = None
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.warning(
+                "KodaxHA audio pipeline failed to start (%s); video only", exc
+            )
+            self._audio = None
+
         _LOGGER.info(
             "KodaxRTSPServer started on %s:%d for camera %s (MAC %s)",
             _RTSP_SERVER_BIND_IP,
@@ -497,6 +919,9 @@ class KodaxRTSPServer:
     async def stop(self) -> None:
         """Cancel the broadcaster task, drain client queues, and close."""
         self._reconnect_delay = _MIN_RECONNECT_DELAY_S
+        if self._audio is not None:
+            await self._audio.stop()
+            self._audio = None
         if self._idle_timer is not None:
             self._idle_timer.cancel()
             self._idle_timer = None
@@ -538,6 +963,7 @@ class KodaxRTSPServer:
             self._port,
             subscribe=self._add_client,
             unsubscribe=self._remove_client,
+            audio_pipeline=self._audio,
         )
         await handler.run(self._http_session)
         _LOGGER.debug("RTSP client disconnected from %s", peer)
@@ -580,8 +1006,11 @@ class KodaxRTSPServer:
                 continue
 
             frames_received = 0
+            audio_feed = self._audio.feed if self._audio is not None else None
             try:
-                async for frame, capture_ms in rx.frame_stream(with_timestamps=True):
+                async for frame, capture_ms in rx.frame_stream(
+                    with_timestamps=True, on_audio=audio_feed
+                ):
                     frames_received += 1
                     key = is_keyframe(frame)
                     if key:
